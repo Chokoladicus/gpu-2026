@@ -1,123 +1,53 @@
-# layernorm_pycuda.py
+import math
 import numpy as np
-import pycuda.driver as cuda
-from pycuda.compiler import SourceModule
+from numba import cuda, float32
 
-cuda.init()
-if cuda.Context.get_current() is None:
-    import pycuda.autoinit  # noqa: F401
+ROW_THREADS = 256
 
-_SRC = r"""
-#define WARPS_PER_BLOCK 8
+@cuda.jit
+def compute_statistics(values, statistics, row_size, epsilon):
+    row = cuda.blockIdx.x
+    thread = cuda.threadIdx.x
+    row_start = row * row_size
 
-__device__ void block_reduce_pair(float &sum, float &square_sum,
-                                  float *shared_sums, float *shared_square_sums,
-                                  int lane, int warp) {
-    #pragma unroll
-    for (unsigned offset = 16; offset; offset >>= 1) {
-        sum        += __shfl_down_sync(0xffffffffu, sum,        offset);
-        square_sum += __shfl_down_sync(0xffffffffu, square_sum, offset);
-    }
-    if (!lane) {
-        shared_sums[warp] = sum;
-        shared_square_sums[warp] = square_sum;
-    }
-    __syncthreads();
-    if (!warp) {
-        sum        = lane < WARPS_PER_BLOCK ? shared_sums[lane]        : 0.0f;
-        square_sum = lane < WARPS_PER_BLOCK ? shared_square_sums[lane] : 0.0f;
-        #pragma unroll
-        for (unsigned offset = 16; offset; offset >>= 1) {
-            sum        += __shfl_down_sync(0xffffffffu, sum,        offset);
-            square_sum += __shfl_down_sync(0xffffffffu, square_sum, offset);
-        }
-        if (!lane) {
-            shared_sums[0] = sum;
-            shared_square_sums[0] = square_sum;
-        }
-    }
-    __syncthreads();
-    sum = shared_sums[0];
-    square_sum = shared_square_sums[0];
-}
+    sums = cuda.shared.array(ROW_THREADS, float32)
+    squares = cuda.shared.array(ROW_THREADS, float32)
 
-__global__ void layernorm(const float *__restrict__ input,
-                          const float *__restrict__ gamma,
-                          const float *__restrict__ beta,
-                          float *__restrict__ output,
-                          int row_size, int use_vectorization, float eps) {
-    const size_t row_offset = (size_t)blockIdx.x * row_size;
-    const float *input_row = input + row_offset;
-    float *output_row = output + row_offset;
-    const float4 *gamma_vectorized = (const float4 *)gamma;
-    const float4 *beta_vectorized = (const float4 *)beta;
-    __shared__ float shared_sums[WARPS_PER_BLOCK];
-    __shared__ float shared_square_sums[WARPS_PER_BLOCK];
+    total = float32(0.0)
+    total_of_squares = float32(0.0)
+    for column in range(thread, row_size, cuda.blockDim.x):
+        value = values[row_start + column]
+        total += value
+        total_of_squares += value * value
 
-    const float reference = input_row[0];
-    float sum = 0.0f, square_sum = 0.0f;
-    if (use_vectorization) {
-        const float4 *input_vectorized = (const float4 *)input_row;
-        for (int vector_index = threadIdx.x; vector_index < row_size / 4; vector_index += blockDim.x) {
-            const float4 value = input_vectorized[vector_index];
-            sum += (value.x - reference) + (value.y - reference)
-                 + (value.z - reference) + (value.w - reference);
-            square_sum += (value.x - reference) * (value.x - reference)
-                        + (value.y - reference) * (value.y - reference)
-                        + (value.z - reference) * (value.z - reference)
-                        + (value.w - reference) * (value.w - reference);
-        }
-    } else {
-        for (int element_index = threadIdx.x; element_index < row_size; element_index += blockDim.x) {
-            const float difference = input_row[element_index] - reference;
-            sum += difference;
-            square_sum += difference * difference;
-        }
-    }
-    block_reduce_pair(sum, square_sum, shared_sums, shared_square_sums,
-                      threadIdx.x & 31, threadIdx.x >> 5);
+    sums[thread] = total
+    squares[thread] = total_of_squares
+    cuda.syncthreads()
 
-    const float centered_sum = sum / row_size;
-    const float mean = reference + centered_sum;
-    const float variance = fmaxf(square_sum / row_size - centered_sum * centered_sum, 0.0f);
-    const float inverse_std = rsqrtf(variance + eps);
+    stride = cuda.blockDim.x // 2
+    while stride > 0:
+        if thread < stride:
+            sums[thread] += sums[thread + stride]
+            squares[thread] += squares[thread + stride]
+        cuda.syncthreads()
+        stride //= 2
 
-    if (use_vectorization) {
-        const float4 *input_vectorized = (const float4 *)input_row;
-        float4 *output_vectorized = (float4 *)output_row;
-        for (int vector_index = threadIdx.x; vector_index < row_size / 4; vector_index += blockDim.x) {
-            const float4 value = input_vectorized[vector_index];
-            const float4 gamma_value = gamma_vectorized[vector_index];
-            const float4 beta_value = beta_vectorized[vector_index];
-            float4 result;
-            result.x = (value.x - mean) * inverse_std * gamma_value.x + beta_value.x;
-            result.y = (value.y - mean) * inverse_std * gamma_value.y + beta_value.y;
-            result.z = (value.z - mean) * inverse_std * gamma_value.z + beta_value.z;
-            result.w = (value.w - mean) * inverse_std * gamma_value.w + beta_value.w;
-            output_vectorized[vector_index] = result;
-        }
-    } else {
-        for (int element_index = threadIdx.x; element_index < row_size; element_index += blockDim.x)
-            output_row[element_index] = (input_row[element_index] - mean)
-                * inverse_std * gamma[element_index] + beta[element_index];
-    }
-}
-"""
+    if thread == 0:
+        mean = sums[0] / float32(row_size)
+        variance = squares[0] / float32(row_size) - mean * mean
+        if variance < float32(0.0):
+            variance = float32(0.0)
+        statistics[row, 0] = mean
+        statistics[row, 1] = float32(1.0) / math.sqrt(variance + epsilon)
 
-_context = None
-_kernel = None
-_device_buffers = [None, None, None, None]
-_buffer_capacities = [0, 0, 0, 0]
-
-
-def _get_device_buffer(buffer_index, required_bytes, data_to_upload=None):
-    if required_bytes > _buffer_capacities[buffer_index]:
-        _device_buffers[buffer_index] = cuda.mem_alloc(required_bytes)
-        _buffer_capacities[buffer_index] = required_bytes
-    if data_to_upload is not None:
-        cuda.memcpy_htod(_device_buffers[buffer_index], data_to_upload)
-    return _device_buffers[buffer_index]
-
+@cuda.jit
+def normalize_elements(values, gamma, beta, statistics, row_size):
+    index = cuda.grid(1)
+    if index < values.size:
+        row = index // row_size
+        column = index % row_size
+        centered = values[index] - statistics[row, 0]
+        values[index] = centered * statistics[row, 1] * gamma[column] + beta[column]
 
 def layernorm_pycuda(input, gamma, beta, row_size, eps=1e-5):
     """
@@ -140,42 +70,30 @@ def layernorm_pycuda(input, gamma, beta, row_size, eps=1e-5):
         Flattened matrix of the same shape as input, containing the row-wise
         normalized results.
     """
-    global _context, _kernel
+    values = np.ascontiguousarray(np.asarray(input, dtype=np.float32)).reshape(-1)
+    gamma_values = np.ascontiguousarray(np.asarray(gamma, dtype=np.float32)).reshape(-1)
+    beta_values = np.ascontiguousarray(np.asarray(beta, dtype=np.float32)).reshape(-1)
 
-    input_values = np.ascontiguousarray(np.asarray(input, dtype=np.float32).ravel())
-    gamma_values = np.ascontiguousarray(np.asarray(gamma, dtype=np.float32).ravel())
-    beta_values = np.ascontiguousarray(np.asarray(beta, dtype=np.float32).ravel())
-
-    element_count = input_values.size
-    if row_size <= 0 or element_count % row_size:
-        raise ValueError(
-            f"input length must be divisible by row_size, got {element_count} / {row_size}"
-        )
+    if row_size <= 0 or values.size % row_size:
+        raise ValueError(f"input length must be divisible by row_size, got {values.size} / {row_size}")
     if gamma_values.size != row_size or beta_values.size != row_size:
         raise ValueError("gamma and beta must have length equal to row_size")
-    if element_count == 0:
-        return input_values.copy()
+    if values.size == 0:
+        return values.copy()
 
-    context = cuda.Context.get_current()
-    if _kernel is None or context != _context:
-        _kernel = SourceModule(_SRC, options=["-O3"]).get_function("layernorm")
-        _context = context
+    row_count = values.size // row_size
 
-    row_count = element_count // row_size
-    use_vectorization = row_size % 4 == 0 and input_values.ctypes.data % 16 == 0
+    device_values = cuda.to_device(values)
+    device_gamma = cuda.to_device(gamma_values)
+    device_beta = cuda.to_device(beta_values)
+    statistics = cuda.device_array((row_count, 2), dtype=np.float32)
 
-    device_input = _get_device_buffer(0, input_values.nbytes, input_values)
-    device_gamma = _get_device_buffer(1, gamma_values.nbytes, gamma_values)
-    device_beta = _get_device_buffer(2, beta_values.nbytes, beta_values)
-    device_output = _get_device_buffer(3, input_values.nbytes)
+    compute_statistics[row_count, ROW_THREADS](device_values, statistics, row_size, np.float32(eps))
 
-    _kernel(device_input, device_gamma, device_beta, device_output,
-            np.int32(row_size), np.int32(use_vectorization), np.float32(eps),
-            grid=(row_count,), block=(256, 1, 1))
+    block_count = (values.size + ROW_THREADS - 1) // ROW_THREADS
+    normalize_elements[block_count, ROW_THREADS](device_values, device_gamma, device_beta, statistics, row_size)
 
-    output_values = np.empty_like(input_values)
-    cuda.memcpy_dtoh(output_values, device_output)
-
+    result = device_values.copy_to_host()
     if isinstance(input, np.ndarray) and input.ndim > 1:
-        output_values = output_values.reshape(input.shape)
-    return output_values
+        result = result.reshape(input.shape)
+    return result
